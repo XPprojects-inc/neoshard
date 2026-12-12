@@ -36,6 +36,17 @@ function GuildIcon(props: { name: string; icon: string }) {
   );
 }
 
+export function createServerError(status: number, message?: string): string {
+  if (status === 0) return "Нет ответа от сервера. Проверьте подключение и список серверов перед повторной попыткой.";
+  if (status === 400 && message === "guild limit reached (200)") return "Достигнут лимит в 200 серверов.";
+  if (status === 400 && message === "name must be 1-100 characters") return "Название должно содержать от 1 до 100 символов.";
+  if (status === 401) return "Сессия истекла. Войдите снова.";
+  if (status === 403) return "Нет прав для создания сервера.";
+  if (status === 429) return "Слишком много запросов. Попробуйте позже.";
+  if (status === 201) return "Не удалось прочитать ответ. Проверьте список серверов перед повторной попыткой.";
+  return `Не удалось создать сервер (HTTP ${status}).`;
+}
+
 export function AddServerModal(props: { open: boolean; onClose: () => void; code?: string }) {
   const [tab, setTab] = createSignal<Tab>("find");
   const [busy, setBusy] = createSignal(false);
@@ -103,15 +114,26 @@ export function AddServerModal(props: { open: boolean; onClose: () => void; code
   const [name, setName] = createSignal("");
   const [isPublic, setPublic] = createSignal(false);
   const create = async () => {
+    if (busy()) return;
+    const publish = isPublic();
     setBusy(true);
-    const r = await api<{ id: string }>("POST", "/guilds", { name: name().trim() });
-    if (r.status === 201 && isPublic()) await api("PUT", `/guilds/${r.body.id}/discovery`, { enabled: true, description: "" });
-    setBusy(false);
-    if (r.status === 201) {
-      toast("Сервер создан");
+    try {
+      const r = await api<{ id?: string; message?: string } | null>("POST", "/guilds", { name: name().trim() });
+      if (r.status !== 201 || !r.body?.id) {
+        toast(createServerError(r.status, r.body?.message), "error");
+        return;
+      }
+      const id = r.body.id;
+      if (publish && (await api("PUT", `/guilds/${id}/discovery`, { enabled: true, description: "" })).status !== 200) {
+        toast("Сервер создан. Проверьте публичный доступ в настройках сервера.", "error");
+      } else {
+        toast("Сервер создан");
+      }
       setName("");
-      done(r.body.id);
-    } else toast("Не удалось создать сервер", "error");
+      done(id);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const tabs: [Tab, string][] = [

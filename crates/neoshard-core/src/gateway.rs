@@ -184,8 +184,11 @@ impl GatewayMachine {
                 self.acked = true;
                 vec![]
             }
-            Some(F::Ready(r)) => {
+            Some(F::Ready(mut r)) => {
                 self.session_id = Some(r.session_id.clone());
+                if !r.resume_url.is_empty() {
+                    r.resume_url = crate::endpoints::resume(&self.url, &r.resume_url);
+                }
                 self.resume_url = Some(r.resume_url.clone()).filter(|u| !u.is_empty());
                 self.last_seq = 0;
                 self.phase = Phase::Ready;

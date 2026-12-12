@@ -8,7 +8,7 @@
     "wasm": "npm run wasm -w @neoshard/core",
     "dev": "npm run dev -w @neoshard/web",
     "build": "npm run build -w @neoshard/web",
-    "test": "npm run test --workspaces --if-present",
+    "test": "node --test deploy/standalone/admin.test.mjs && npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present"
   },
   "engines": { "node": ">=20" }

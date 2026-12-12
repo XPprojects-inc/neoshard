@@ -7,6 +7,8 @@ import { Monitor, MonitorOff, Mic, MicOff, PhoneOff, Video, VideoOff } from "../
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { Room, RoomEvent, Track, type Participant, type RemoteTrack } from "livekit-client";
 
+import { instanceUrl } from "../instance";
+import { voiceEndpoint } from "../networkChecks";
 import { UserAvatar } from "../profile/components";
 import { api, core, state } from "../state";
 import { prefs } from "../prefs";
@@ -105,7 +107,7 @@ export default function Voice(props: { channelId: string; guildId: string; onLea
       .on(RoomEvent.LocalTrackUnpublished, refresh)
       .on(RoomEvent.Disconnected, () => toast("Голосовое соединение разорвано", "error"));
     try {
-      await room.connect(r.body.url, r.body.token, iceServers ? { rtcConfig: { iceServers, iceTransportPolicy: "all" } } : undefined);
+      await room.connect(voiceEndpoint(instanceUrl(), r.body.url).href, r.body.token, iceServers ? { rtcConfig: { iceServers, iceTransportPolicy: "all" } } : undefined);
     } catch (e) {
       setError(`Не удалось подключиться: ${String(e)}`);
       return;

@@ -6,8 +6,10 @@ import { createResource, createSignal, For, onCleanup, onMount, Show, type JSX }
 import { Portal } from "solid-js/web";
 
 import { copy, statusName } from "../actions";
-import { Bell, Headphones, Keyboard, Lock, LogOut, MonitorSmartphone, Palette, Shield, Sparkles, UserIcon, X } from "../icons";
-import { installPlugin, listPlugins, removePlugin, stopAllPlugins } from "../plugins/host";
+import { Bell, Globe, Headphones, Keyboard, Lock, LogOut, MonitorSmartphone, Palette, Shield, Sparkles, UserIcon, X } from "../icons";
+import { stopAllPlugins } from "../plugins/host";
+import { PluginManager } from "../plugins/PluginManager";
+import { Diagnostics } from "./Diagnostics";
 import { prefs, setPref } from "../prefs";
 import { cssUrl, UserAvatar } from "../profile/components";
 import { hex } from "../profile/cosmetics";
@@ -15,7 +17,7 @@ import { fetchProfile } from "../profile/data";
 import { ProfileEditor } from "../profile/ProfileEditor";
 import { api, asset, core, sid, state } from "../state";
 
-export type SettingsTab = "account" | "profiles" | "security" | "privacy" | "devices" | "appearance" | "voice" | "notifications" | "keybinds" | "plugins";
+export type SettingsTab = "account" | "profiles" | "security" | "privacy" | "devices" | "appearance" | "voice" | "notifications" | "keybinds" | "plugins" | "connection";
 type Tab = SettingsTab;
 
 interface SessionRow {
@@ -44,6 +46,7 @@ const NAV: Array<{ group: string; items: Array<[Tab, string, () => JSX.Element]>
       ["voice", "Голос и видео", () => <Headphones size={16} />],
       ["notifications", "Уведомления", () => <Bell size={16} />],
       ["keybinds", "Сочетания клавиш", () => <Keyboard size={16} />],
+      ["connection", "Соединение", () => <Globe size={16} />],
       ["plugins", "Плагины", () => <Sparkles size={16} />],
     ],
   },
@@ -107,7 +110,7 @@ function SettingsLayer(props: { onClose: () => void; initial?: Tab }) {
               <LogOut size={16} />
               Выйти
             </button>
-            <p class="settings-version">NeoShard · веб-клиент</p>
+            <p class="settings-version">NeoShard · {__APP_VERSION__}</p>
           </div>
         </nav>
         <main class="settings-content">
@@ -125,7 +128,8 @@ function SettingsLayer(props: { onClose: () => void; initial?: Tab }) {
             {page("voice", "Голос и видео", () => <VoiceSettings />)}
             {page("notifications", "Уведомления", () => <Notifications />)}
             {page("keybinds", "Сочетания клавиш", () => <Keybinds />)}
-            {page("plugins", "Плагины", () => <Plugins />)}
+            {page("connection", "Диагностика соединения", () => <Diagnostics />)}
+            {page("plugins", "Плагины", () => <PluginManager />)}
           </div>
           <div class="settings-close">
             <button class="settings-close-btn" aria-label="Закрыть настройки (Esc)" onClick={props.onClose}>
@@ -476,40 +480,6 @@ function Appearance() {
         <textarea id="theme-json" class="ns-input" style={{ height: "120px", padding: "8px" }} value={json()} onInput={(e) => setJson(e.currentTarget.value)} placeholder='{"name":"моя","scheme":"dark","colors":{"accent":"#ff8800"}}' />
       </div>
       <Button onClick={importTheme}>Применить</Button>
-    </>
-  );
-}
-
-function Plugins() {
-  const [url, setUrl] = createSignal("");
-  const [list, setList] = createSignal(listPlugins());
-  return (
-    <>
-      <p style={{ margin: 0 }} class="edited">Плагины работают в изолированной песочнице и видят только то, что вы разрешите.</p>
-      <TextField label="Адрес плагина (https://…/plugin.js)" value={url()} onInput={setUrl} />
-      <Button
-        onClick={async () => {
-          try {
-            await installPlugin(url().trim());
-            setList(listPlugins());
-            setUrl("");
-          } catch (e) {
-            toast(String(e), "error");
-          }
-        }}
-      >
-        Установить
-      </Button>
-      <For each={list()} fallback={<span class="edited">Нет установленных плагинов</span>}>
-        {(p) => (
-          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
-            <span>
-              <b>{p.manifest.name}</b> — {p.manifest.permissions.join(", ") || "без разрешений"}
-            </span>
-            <Button size="sm" variant="ghost" onClick={() => (removePlugin(p.url), setList(listPlugins()))}>Удалить</Button>
-          </div>
-        )}
-      </For>
     </>
   );
 }

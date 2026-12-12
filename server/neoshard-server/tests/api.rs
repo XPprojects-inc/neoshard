@@ -11,6 +11,29 @@ use reqwest::Method;
 use serde_json::json;
 
 #[sqlx::test(migrations = "../migrations")]
+async fn cross_origin_guild_creation_allows_bearer_auth(pool: sqlx::PgPool) {
+    let s = spawn(pool).await;
+    let requested = "authorization,content-type";
+    let preflight = s
+        .http
+        .request(Method::OPTIONS, s.url("/guilds"))
+        .header("origin", "https://client.example")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", requested)
+        .send()
+        .await
+        .unwrap();
+    assert!(preflight.status().is_success());
+    let headers = preflight.headers();
+    assert_eq!(headers["access-control-allow-origin"], "*");
+    let allowed = headers["access-control-allow-headers"].to_str().unwrap();
+    for name in requested.split(',') {
+        let mut fields = allowed.split(',').map(str::trim);
+        assert!(fields.any(|h| h.eq_ignore_ascii_case(name)));
+    }
+}
+
+#[sqlx::test(migrations = "../migrations")]
 async fn register_login_and_sessions(pool: sqlx::PgPool) {
     let s = spawn(pool).await;
     let (tok, uid) = s.register("alice").await;

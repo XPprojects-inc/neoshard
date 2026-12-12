@@ -133,3 +133,15 @@ kbd { font-family: var(--ns-font-mono); font-size: 12px; background: var(--ns-su
 .sticker-admin-item img { width: 96px; height: 96px; object-fit: contain; }
 .sticker-admin-item .ns-icon-btn { position: absolute; top: 4px; right: 4px; }
 .rule-card code { display: block; margin: 6px 0; }
+
+/* Connection diagnostics */
+.diagnostics { min-width: 0; }
+.diagnostic-list { margin: 20px 0; padding: 0 16px; background: var(--ns-surface); border-radius: var(--ns-radius-lg); }
+.diagnostic-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 12px; align-items: baseline; padding: 16px 0; }
+.diagnostic-row + .diagnostic-row { border-top: 1px solid var(--ns-border); }
+.diagnostic-row dt { font-weight: 600; }
+.diagnostic-row dd { margin: 0; color: var(--ns-text-muted); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.diagnostic-row[data-state="ok"] dd { color: var(--ns-success, var(--ns-text)); }
+.diagnostic-row[data-state="error"] dd { color: var(--ns-danger); }
+.diagnostic-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+@media (max-width: 560px) { .diagnostic-row { grid-template-columns: 1fr; gap: 4px; } }

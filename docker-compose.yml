@@ -2,6 +2,8 @@
 #
 #   docker compose up -d                                   → http://localhost
 #   NEOSHARD_DOMAIN=chat.example.com docker compose up -d  → https://chat.example.com
+#   node deploy/standalone/admin.mjs setup                 → optional first-run wizard
+#   node deploy/standalone/admin.mjs status --watch        → local operator dashboard
 #
 # A standalone server: it does not federate with other servers. Data stays on this
 # machine (Docker volumes), secrets are generated on first start. Ports: 80/443 (site,
@@ -49,6 +51,7 @@ services:
     environment:
       <<: *domain
       NEOSHARD_HTTP_PORT: ${NEOSHARD_HTTP_PORT:-80}
+      NEOSHARD_VOICE_PORT: ${NEOSHARD_VOICE_PORT:-7880}
       NEOSHARD_TRUST_PROXY: "true"
       NEOSHARD_REGISTRATION_OPEN: ${NEOSHARD_REGISTRATION_OPEN:-true}
       NEOSHARD_FEDERATION: "false"
@@ -72,7 +75,9 @@ services:
     environment:
       <<: *domain
       NEOSHARD_PUBLIC_IP: ${NEOSHARD_PUBLIC_IP:-}
-    ports: ["7881:7881", "7882:7882/udp"]
+    ports:
+      - "${NEOSHARD_BIND_PREFIX:-}7881:7881"
+      - "${NEOSHARD_BIND_PREFIX:-}7882:7882/udp"
     volumes:
       - ./deploy/standalone/livekit-entry.sh:/livekit-entry.sh:ro
       - ./deploy/standalone/livekit.yaml:/etc/livekit.yaml:ro
@@ -86,9 +91,10 @@ services:
     entrypoint: ["/bin/sh", "/caddy-entry.sh"]
     environment: *domain
     ports:
-      - "${NEOSHARD_HTTP_PORT:-80}:80"
-      - "443:443"
-      - "7880:7880"
+      - "${NEOSHARD_BIND_PREFIX:-}${NEOSHARD_HTTP_PORT:-80}:80"
+      # The wizard leaves this host port empty for localhost (random, loopback only).
+      - "${NEOSHARD_BIND_PREFIX:-}${NEOSHARD_HTTPS_PORT-443}:443"
+      - "${NEOSHARD_BIND_PREFIX:-}${NEOSHARD_VOICE_PORT:-7880}:7880"
     volumes:
       - ./deploy/standalone/caddy-entry.sh:/caddy-entry.sh:ro
       - ./deploy/standalone/Caddyfile:/etc/caddy/Caddyfile:ro

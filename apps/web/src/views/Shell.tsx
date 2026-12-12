@@ -6,13 +6,13 @@ import { activeCustom, copy, ensureUsers, loadGuildMembers, openDm, roleColor, s
 import { ArrowLeft, ChevronDown, ChevronRight, Copy, Hash, MessageSquarePlus, Headphones, HeadphoneOff, Lock, LogOut, Megaphone, MessageSquare, Mic, MicOff, Pencil, Phone, Pin, Plus, Settings, Smile, UserPlus, Users, Volume2 } from "../icons";
 import { Markdown } from "../markdown";
 import { notify } from "../notifications";
-import { forwardToPlugins, startInstalledPlugins } from "../plugins/host";
+import { forwardToPlugins, startInstalledPlugins, stopAllPlugins } from "../plugins/host";
 import { prefs, setPref, toggleCategory } from "../prefs";
 import { TagChip, UserAvatar, UserName } from "../profile/components";
 import { CustomStatusModal } from "../profile/CustomStatus";
 import { currentGuild, openProfile } from "../profile/data";
 import { ProfileLayer } from "../profile/ProfileLayer";
-import { api, asset, core, observeUpdates, setGuildOrder, setState, sid, state, type GuildView, type Id } from "../state";
+import { api, asset, core, observeUpdates, setGuildOrder, sid, state, type GuildView, type Id } from "../state";
 import { snowflakeTime } from "../time";
 import { Lightbox } from "./Attachments";
 import { FriendsPage, pendingIncoming, relationshipItems } from "./Friends";
@@ -678,6 +678,11 @@ function GroupDmModal(props: { open: boolean; onClose: () => void }) {
 export default function Shell() {
   onMount(() => {
     startInstalledPlugins();
+    onCleanup(() => {
+      observeUpdates(undefined);
+      stopAllPlugins();
+      setSettingsOpen(undefined);
+    });
     observeUpdates((u) => {
       forwardToPlugins(u);
       notify(u);
@@ -718,7 +723,7 @@ export default function Shell() {
   const back = () => {
     setVoiceChannel(undefined);
     setMobileMembers(false);
-    setState("selection", "channel", undefined);
+    select(state.selection.guild);
   };
   let shellEl!: HTMLDivElement;
   onMount(() => installRipples(shellEl));
@@ -750,7 +755,8 @@ export default function Shell() {
         </Show>
         <Show when={banner()}>
           <div class="conn-banner" role="status">
-            {banner()}
+            {banner()}{" "}
+            <button class="conn-retry" onClick={() => openSettings("connection")}>Диагностика</button>
             <Show when={state.connection.state === ConnectionState.DISCONNECTED}>
               {" "}
               <button class="conn-retry" onClick={() => location.reload()}>Обновить</button>
@@ -899,6 +905,8 @@ function MobileYou(props: { onSettings: (t: SettingsTab) => void }) {
     ["appearance", "Внешний вид"],
     ["voice", "Голос и видео"],
     ["notifications", "Уведомления"],
+    ["connection", "Соединение"],
+    ["plugins", "Плагины"],
   ];
   return (
     <section class="m3-you" aria-label="Вы">

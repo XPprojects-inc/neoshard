@@ -15,6 +15,7 @@
 
 pub mod cache;
 pub mod core;
+mod endpoints;
 pub mod gateway;
 pub mod outbox;
 

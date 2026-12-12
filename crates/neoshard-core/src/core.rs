@@ -14,6 +14,7 @@ use neoshard_proto::v1::{self, event::Kind};
 use prost::Message as _;
 
 use crate::cache::Cache;
+use crate::endpoints;
 use crate::gateway::{Action, GatewayMachine};
 use crate::outbox::{Outbox, OutboxEvent, Pending};
 
@@ -46,6 +47,9 @@ pub enum Effect {
     Persist(Vec<u8>),
 }
 
+#[path = "catchup.rs"]
+mod catchup;
+
 #[cfg(feature = "e2ee")]
 #[path = "e2ee_flow.rs"]
 mod e2ee_flow;
@@ -64,6 +68,9 @@ enum Purpose {
     History {
         channel_id: u64,
         limit: usize,
+    },
+    CatchUp {
+        channel_id: u64,
     },
     Plain {
         request_id: u64,
@@ -99,6 +106,7 @@ pub struct Core {
     next_http: u64,
     online: bool,
     selected: Option<u64>,
+    gaps: HashMap<u64, catchup::Gap>,
     dirty: bool,
     last_persist: u64,
     seed: u64,
@@ -146,6 +154,7 @@ impl Core {
             next_http: 1,
             online: true,
             selected: None,
+            gaps: HashMap::new(),
             dirty: false,
             last_persist: 0,
             seed,
@@ -186,9 +195,11 @@ impl Core {
         {
             self.mls_passthrough = s.mls_state.clone();
         }
-        self.base = s.api_base.trim_end_matches('/').to_string();
-        self.api = format!("{}/api/v1", self.base);
-        self.gateway_url = s.gateway_url.clone();
+        self.set_base(&s.api_base);
+        // Older snapshots can contain an unusable localhost gateway.
+        if !s.gateway_url.is_empty() {
+            self.gateway_url = endpoints::gateway(&self.base, &s.gateway_url);
+        }
         self.token = s.token.clone();
         if let Some(r) = s.ready {
             self.updates.push(upd(update::Kind::Ready(r)));
@@ -204,13 +215,14 @@ impl Core {
     fn http(&mut self, purpose: Purpose, method: &'static str, path: &str, body: Option<String>) {
         let id = self.next_http;
         self.next_http += 1;
+        let auth = (!matches!(purpose, Purpose::Discovery) && !self.token.is_empty())
+            .then(|| format!("Bearer {}", self.token));
         self.http.insert(id, purpose);
         let url = if path.starts_with("http") {
             path.to_string()
         } else {
             format!("{}{}", self.api, path)
         };
-        let auth = (!self.token.is_empty()).then(|| format!("Bearer {}", self.token));
         self.effects.push(Effect::Http(HttpRequest {
             id,
             method,
@@ -234,13 +246,18 @@ impl Core {
                             reason: String::new(),
                         })));
                 }
-                Action::Ready(r) => {
+                Action::Ready(mut r) => {
+                    if !r.files_base.is_empty() {
+                        r.files_base = endpoints::web(&self.base, &r.files_base, "files");
+                    }
+                    self.record_gaps(&r);
                     self.cache.load_ready(&r);
                     self.dirty = true;
                     #[cfg(feature = "e2ee")]
                     self.e2ee_after_ready();
                     self.updates.push(upd(update::Kind::Ready(*r)));
                     self.emit_permissions();
+                    self.pump_catchup(self.now as u64);
                 }
                 Action::Events(events) => self.apply_events(events),
                 Action::Fatal(reason) => {
@@ -318,7 +335,18 @@ impl Core {
         })));
     }
 
+    fn reset_endpoints(&mut self) {
+        self.gateway_url.clear();
+        self.gaps.clear();
+        // Ignore late responses from the previous session.
+        self.http.retain(|_, p| {
+            !matches!(p, Purpose::Discovery | Purpose::Auth)
+                && !matches!(p, Purpose::CatchUp { .. } | Purpose::History { .. })
+        });
+    }
+
     fn set_base(&mut self, base: &str) {
+        self.reset_endpoints();
         self.base = base.trim_end_matches('/').to_string();
         self.api = format!("{}/api/v1", self.base);
     }
@@ -451,6 +479,8 @@ impl Core {
                     self.run_actions(a);
                 }
                 self.machine = None;
+                self.reset_endpoints();
+                self.selected = None;
                 self.token.clear();
                 self.cache = Cache::default();
                 #[cfg(feature = "e2ee")]
@@ -662,7 +692,14 @@ impl Core {
             }
             command::Kind::SelectChannel(s) => {
                 self.selected = Some(s.channel_id).filter(|c| *c != 0);
+                // Pause pagination when leaving a conversation. A late response
+                // must not race a newer request when it is selected again.
+                self.http.retain(|_, p| match p {
+                    Purpose::CatchUp { channel_id } => Some(*channel_id) == self.selected,
+                    _ => true,
+                });
                 self.emit_permissions();
+                self.pump_catchup(now);
             }
             command::Kind::Network(n) => {
                 self.online = n.online;
@@ -797,8 +834,8 @@ impl Core {
                 let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
                 match (r.status, v["gateway"].as_str(), v["api"].as_str()) {
                     (200, Some(gw), Some(api)) => {
-                        self.gateway_url = gw.to_string();
-                        self.api = api.trim_end_matches('/').to_string();
+                        self.gateway_url = endpoints::gateway(&self.base, gw);
+                        self.api = endpoints::web(&self.base, api, "api/v1");
                         self.start_gateway(now);
                     }
                     _ if !self.gateway_url.is_empty() => self.start_gateway(now), // offline: cached endpoints
@@ -851,6 +888,7 @@ impl Core {
                     }
                 }
             }
+            Purpose::CatchUp { channel_id } => self.finish_catchup(channel_id, r, now),
             Purpose::History { channel_id, limit } => {
                 if r.status == 200 {
                     #[allow(unused_mut)]
@@ -892,6 +930,7 @@ impl Core {
             self.run_actions(a);
         }
         self.pump_outbox(now);
+        self.pump_catchup(now);
         if self.dirty
             && !self.token.is_empty()
             && now.saturating_sub(self.last_persist) >= PERSIST_EVERY_MS
@@ -1020,6 +1059,103 @@ mod tests {
                 |e| matches!(e, Effect::WsConnect(u) if u.starts_with("wss://gw.x.ru/gateway"))
             )
         );
+    }
+
+    #[test]
+    fn standalone_discovery_keeps_guilds_and_reconnect_on_the_login_host() {
+        let mut c = Core::new("test", 1);
+        c.command(
+            cmd(command::Kind::Connect(api::Connect {
+                api_base: "http://192.168.1.20:8080/".into(),
+                gateway_url: String::new(),
+                token: "tok".into(),
+            })),
+            0,
+        );
+        let Effect::Http(req) = c.take_effects().remove(0) else {
+            panic!()
+        };
+        assert_eq!(req.url, "http://192.168.1.20:8080/.well-known/neoshard");
+        assert!(req.auth.is_none());
+        c.on_http(
+            HttpResponse {
+                id: req.id,
+                status: 200,
+                body: r#"{"api":"http://localhost/api/v1","gateway":"ws://localhost/gateway"}"#
+                    .into(),
+                retry_after_ms: 0,
+            },
+            1,
+        );
+        let ws = Effect::WsConnect("ws://192.168.1.20:8080/gateway?v=1&compress=zstd".into());
+        assert!(c.take_effects().contains(&ws));
+
+        c.command(
+            cmd(command::Kind::Api(api::ApiRequest {
+                method: "POST".into(),
+                path: "/guilds".into(),
+                body_json: r#"{"name":"test"}"#.into(),
+            })),
+            2,
+        );
+        let Effect::Http(req) = c.take_effects().remove(0) else {
+            panic!()
+        };
+        assert_eq!(req.url, "http://192.168.1.20:8080/api/v1/guilds");
+        assert_eq!(req.auth.as_deref(), Some("Bearer tok"));
+
+        c.on_ws_open(3);
+        c.on_ws_frame(&frame(F::Hello(v1::Hello::default())), 4);
+        c.on_ws_frame(
+            &frame(F::Ready(v1::Ready {
+                session_id: "s".into(),
+                resume_url: "ws://localhost/gateway".into(),
+                files_base: "http://localhost/files".into(),
+                ..Default::default()
+            })),
+            5,
+        );
+        c.take_effects();
+        let ready = c
+            .drain_updates()
+            .updates
+            .into_iter()
+            .find_map(|u| match u.kind {
+                Some(update::Kind::Ready(r)) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(ready.files_base, "http://192.168.1.20:8080/files");
+        c.on_ws_close(6);
+        c.tick(6);
+        assert!(c.take_effects().contains(&ws));
+    }
+
+    #[test]
+    fn cached_loopback_gateway_is_corrected_even_when_discovery_fails() {
+        let mut c = Core::new("test", 1);
+        let snapshot = CacheSnapshot {
+            api_base: "https://chat.example".into(),
+            token: "tok".into(),
+            gateway_url: "ws://localhost/gateway".into(),
+            ..Default::default()
+        };
+        assert!(c.restore(&snapshot.encode_to_vec()));
+        let effects = c.take_effects();
+        let Effect::Http(req) = effects.last().unwrap() else {
+            panic!()
+        };
+        c.on_http(
+            HttpResponse {
+                id: req.id,
+                status: 0,
+                body: String::new(),
+                retry_after_ms: 0,
+            },
+            1,
+        );
+        let ws = Effect::WsConnect("wss://chat.example/gateway?v=1&compress=zstd".into());
+        assert!(c.take_effects().contains(&ws));
     }
 
     #[test]
@@ -1180,6 +1316,194 @@ mod tests {
         let ups = c.drain_updates().updates;
         assert!(matches!(&ups[0].kind, Some(update::Kind::Event(_))));
         assert_eq!(c.cache.messages[&10].len(), 1);
+    }
+
+    fn select(c: &mut Core, channel_id: u64) {
+        let selection = api::SelectChannel { channel_id };
+        c.command(cmd(command::Kind::SelectChannel(selection)), 1);
+    }
+
+    fn chat() -> Core {
+        let mut c = connected();
+        c.cache.put_message(v1::Message {
+            channel_id: 10,
+            id: 42,
+            ..Default::default()
+        });
+        select(&mut c, 10);
+        c
+    }
+
+    fn fresh_ready(c: &mut Core, last: u64) {
+        let mut r = c.cache.snapshot("", "", "").ready.unwrap();
+        r.session_id = "new".into();
+        r.guilds[0].channels[0].last_message_id = last;
+        c.on_ws_frame(&frame(F::Ready(r)), 5);
+    }
+
+    fn next_history(c: &mut Core) -> Option<HttpRequest> {
+        c.take_effects().into_iter().find_map(|e| match e {
+            Effect::Http(req) if req.url.contains("/messages?") => Some(req),
+            _ => None,
+        })
+    }
+
+    fn history_page(c: &mut Core, id: u64, ids: std::ops::RangeInclusive<u64>) {
+        let rows: Vec<_> = ids
+            .map(|mid| v1::Message {
+                id: mid,
+                channel_id: 10,
+                ..Default::default()
+            })
+            .collect();
+        c.on_http(
+            HttpResponse {
+                id,
+                status: 200,
+                body: serde_json::to_string(&rows).unwrap(),
+                retry_after_ms: 0,
+            },
+            10,
+        );
+    }
+
+    #[test]
+    fn fresh_ready_pages_forward_without_overwriting_live_messages() {
+        let mut c = chat();
+        fresh_ready(&mut c, 144);
+        let req = next_history(&mut c).unwrap();
+        let path = "/channels/10/messages?limit=100&after=42";
+        assert!(req.url.ends_with(path));
+        assert_eq!(req.auth.as_deref(), Some("Bearer tok"));
+        c.tick(6);
+        assert!(next_history(&mut c).is_none());
+        history_page(&mut c, req.id, 43..=142);
+        let second = next_history(&mut c).unwrap();
+        assert!(second.url.ends_with("&after=142"));
+        c.cache.put_message(v1::Message {
+            id: 144,
+            channel_id: 10,
+            content: "live".into(),
+            ..Default::default()
+        });
+        history_page(&mut c, second.id, 143..=145);
+        assert!(next_history(&mut c).is_none());
+        let list = &c.cache.messages[&10];
+        assert_eq!(list.len(), 103);
+        assert_eq!(list.back().unwrap().content, "live");
+        assert!(c.cache.history(10, 43, 2).is_none());
+        let mut received = Vec::new();
+        for u in c.drain_updates().updates {
+            if let Some(update::Kind::History(h)) = u.kind {
+                assert!(!h.reached_start);
+                received.extend(h.messages.iter().map(|m| m.id));
+            }
+        }
+        assert_eq!(received, (43..=143).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn resuming_uses_replay_without_an_extra_history_request() {
+        let mut c = chat();
+        c.on_ws_close(2);
+        c.tick(2);
+        c.on_ws_open(3);
+        c.on_ws_frame(&frame(F::Hello(v1::Hello::default())), 4);
+        let m = v1::Message {
+            channel_id: 10,
+            id: 43,
+            ..Default::default()
+        };
+        let replay = frame(F::Dispatch(v1::DispatchBatch {
+            items: vec![v1::Dispatch {
+                seq: 1,
+                event: Some(v1::Event {
+                    kind: Some(Kind::MessageCreate(m)),
+                }),
+            }],
+        }));
+        c.on_ws_frame(&replay, 5);
+        c.on_ws_frame(&replay, 6);
+        c.on_ws_frame(&frame(F::Resumed(v1::Resumed { replayed: 1 })), 7);
+        assert!(next_history(&mut c).is_none());
+        assert_eq!(c.cache.messages[&10].len(), 2);
+        let updates = c.drain_updates().updates;
+        let events = updates
+            .iter()
+            .filter(|u| matches!(u.kind, Some(update::Kind::Event(_))));
+        assert_eq!(events.count(), 1);
+    }
+
+    #[test]
+    fn inactive_chats_wait_and_stale_pages_are_ignored() {
+        let mut c = chat();
+        select(&mut c, 0);
+        fresh_ready(&mut c, 43);
+        assert!(next_history(&mut c).is_none());
+        select(&mut c, 10);
+        let first = next_history(&mut c).unwrap();
+        select(&mut c, 11);
+        history_page(&mut c, first.id, 43..=43);
+        assert_eq!(c.cache.messages[&10].len(), 1);
+        select(&mut c, 10);
+        let retry = next_history(&mut c).unwrap();
+        assert_eq!(retry.url, first.url);
+        c.command(cmd(command::Kind::Logout(api::Logout {})), 11);
+        history_page(&mut c, retry.id, 43..=43);
+        assert!(c.cache.messages.is_empty());
+    }
+
+    #[test]
+    fn ready_replaces_a_stale_request_even_if_live_messages_advanced() {
+        let mut c = chat();
+        fresh_ready(&mut c, 43);
+        let first = next_history(&mut c).unwrap();
+        c.cache.put_message(v1::Message {
+            channel_id: 10,
+            id: 44,
+            ..Default::default()
+        });
+        fresh_ready(&mut c, 45);
+        let replacement = next_history(&mut c).unwrap();
+        assert_eq!(replacement.url, first.url);
+        history_page(&mut c, first.id, 43..=43);
+        assert_eq!(c.cache.messages[&10].len(), 2);
+        history_page(&mut c, replacement.id, 43..=45);
+        assert_eq!(c.cache.messages[&10].len(), 4);
+    }
+
+    #[test]
+    fn ready_fetches_the_latest_page_for_an_uncached_selected_chat() {
+        let mut c = connected();
+        select(&mut c, 10);
+        fresh_ready(&mut c, 43);
+        let req = next_history(&mut c).unwrap();
+        assert!(req.url.ends_with("/channels/10/messages?limit=100"));
+        history_page(&mut c, req.id, 42..=43);
+        assert!(c.cache.history(10, 0, 50).unwrap().reached_start);
+    }
+
+    #[test]
+    fn catchup_respects_retry_after() {
+        let mut c = chat();
+        fresh_ready(&mut c, 43);
+        let req = next_history(&mut c).unwrap();
+        c.on_http(
+            HttpResponse {
+                id: req.id,
+                status: 429,
+                body: String::new(),
+                retry_after_ms: 3_000,
+            },
+            10,
+        );
+        c.tick(3_009);
+        assert!(next_history(&mut c).is_none());
+        c.tick(3_010);
+        let retry = next_history(&mut c).unwrap();
+        assert_eq!(retry.url, req.url);
+        history_page(&mut c, retry.id, 43..=43);
+        assert_eq!(c.cache.messages[&10].len(), 2);
     }
 
     #[test]

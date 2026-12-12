@@ -528,7 +528,7 @@ export function attachCore(c: NeoShardCore): void {
 
 let onBatch: ((u: Update[]) => void) | undefined;
 /** Extra observer of update batches (plugins). */
-export function observeUpdates(f: (u: Update[]) => void): void {
+export function observeUpdates(f: ((u: Update[]) => void) | undefined): void {
   onBatch = f;
 }
 

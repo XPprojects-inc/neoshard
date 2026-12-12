@@ -2153,6 +2153,7 @@ dependencies = [
  "criterion",
  "futures-util",
  "getrandom 0.2.17",
+ "http",
  "js-sys",
  "neoshard-proto",
  "neoshard-server",
