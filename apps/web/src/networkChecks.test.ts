@@ -37,6 +37,10 @@ describe("connection diagnostics", () => {
     expect(values.voice?.level).toBe("ok");
     expect(JSON.stringify(values)).not.toContain("secret");
     expect(fetcher.mock.calls[1][0]).toBe("https://chat.example:7880/");
+    expect(fetcher.mock.calls[0][1].redirect).toBe("error");
+    expect(fetcher.mock.calls[1][1]).toMatchObject({
+      mode: "no-cors", method: "HEAD", redirect: "follow", referrerPolicy: "no-referrer",
+    });
     for (const [, init] of fetcher.mock.calls) expect(init.credentials).toBe("omit");
   });
   it("reports standalone defaults and an opaque LiveKit response separately from expired auth", async () => {

@@ -2,6 +2,7 @@ import { ChannelType, ConnectionState, Permission, Status, hasPermission, type C
 import { Button, createContextMenu, createReorder, IconButton, Menu, Modal, Popover, TextField, toast, Tooltip, type MenuItem } from "@neoshard/ui";
 import { createEffect, createMemo, createResource, createSignal, For, lazy, onCleanup, onMount, Show, Suspense } from "solid-js";
 
+import config from "../../neoshard.config.json";
 import { activeCustom, copy, ensureUsers, loadGuildMembers, openDm, roleColor, select, setMyPresence, STATUS_LABEL, statusName } from "../actions";
 import { ArrowLeft, ChevronDown, ChevronRight, Copy, Hash, MessageSquarePlus, Headphones, HeadphoneOff, Lock, LogOut, Megaphone, MessageSquare, Mic, MicOff, Pencil, Phone, Pin, Plus, Settings, Smile, UserPlus, Users, Volume2 } from "../icons";
 import { Markdown } from "../markdown";
@@ -677,14 +678,14 @@ function GroupDmModal(props: { open: boolean; onClose: () => void }) {
 
 export default function Shell() {
   onMount(() => {
-    startInstalledPlugins();
+    if (config.features.plugins) startInstalledPlugins();
     onCleanup(() => {
       observeUpdates(undefined);
       stopAllPlugins();
       setSettingsOpen(undefined);
     });
     observeUpdates((u) => {
-      forwardToPlugins(u);
+      if (config.features.plugins) forwardToPlugins(u);
       notify(u);
     });
   });
@@ -906,8 +907,8 @@ function MobileYou(props: { onSettings: (t: SettingsTab) => void }) {
     ["voice", "Голос и видео"],
     ["notifications", "Уведомления"],
     ["connection", "Соединение"],
-    ["plugins", "Плагины"],
   ];
+  if (config.features.plugins) rows.push(["plugins", "Плагины"]);
   return (
     <section class="m3-you" aria-label="Вы">
       <button class="m3-you-card m3-tap" onClick={() => openProfile({ userId: sid(me()?.id ?? 0n), full: true })}>

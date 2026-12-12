@@ -16,7 +16,7 @@ members = [
 exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.88"
 repository = "https://github.com/neoshard/neoshard"

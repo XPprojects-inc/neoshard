@@ -336,6 +336,7 @@ impl Core {
     }
 
     fn reset_endpoints(&mut self) {
+        self.mfa_ticket = None;
         self.gateway_url.clear();
         self.gaps.clear();
         // Ignore late responses from the previous session.
@@ -1644,6 +1645,25 @@ mod tests {
         c2.persist_now(1);
         let again = CacheSnapshot::decode(persisted(&mut c2).expect("persist").as_slice()).unwrap();
         assert_eq!(again.mls_state, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn cancelling_or_restarting_login_discards_the_mfa_ticket() {
+        let mut c = Core::new("t", 1);
+        c.mfa_ticket = Some("old".into());
+        c.command(cmd(command::Kind::Logout(api::Logout {})), 0);
+        assert!(c.mfa_ticket.is_none());
+
+        c.mfa_ticket = Some("previous-instance".into());
+        c.command(
+            cmd(command::Kind::Login(api::Login {
+                api_base: "https://new.example".into(),
+                login: "alice".into(),
+                password: "p".into(),
+            })),
+            1,
+        );
+        assert!(c.mfa_ticket.is_none());
     }
 
     #[test]

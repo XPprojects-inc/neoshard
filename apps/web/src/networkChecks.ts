@@ -100,7 +100,8 @@ export async function diagnose(
       url.search = "";
       // LiveKit often has no CORS on its HTTP root. Opaque responses prove
       // reachability only, never that a media session can be established.
-      const res = await fetch(url.href, { ...options, method: "HEAD", mode: "no-cors" });
+      // Browsers require redirect "follow" for cross-origin no-cors requests.
+      const res = await fetch(url.href, { ...options, method: "HEAD", mode: "no-cors", redirect: "follow" });
       if (res.type === "opaque") emit("voice", { level: "warn", detail: "Узел отвечает. Статус скрыт браузером." }, voiceStart);
       else if (res.ok) emit("voice", { level: "ok", detail: "Узел сигнализации доступен" }, voiceStart);
       else emit("voice", failure(`Ошибка HTTP ${res.status}`));

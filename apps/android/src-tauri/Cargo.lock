@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-core"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2493,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-proto"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "bitflags 2.13.2",
  "pbjson",

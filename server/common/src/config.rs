@@ -50,6 +50,14 @@ pub struct Config {
     #[arg(long, env = "NEOSHARD_REGISTRATION_OPEN", default_value_t = true, action = clap::ArgAction::Set)]
     pub registration_open: bool,
 
+    /// Public operator details shown before registration. Leave unset for private instances.
+    #[arg(long, env = "NEOSHARD_OPERATOR_NAME")]
+    pub operator_name: Option<String>,
+    #[arg(long, env = "NEOSHARD_PRIVACY_CONTACT")]
+    pub privacy_contact: Option<String>,
+    #[arg(long, env = "NEOSHARD_PRIVACY_URL")]
+    pub privacy_url: Option<String>,
+
     /// Run only some services: `all`, `api`, `gateway` (comma separated).
     #[arg(long, env = "NEOSHARD_ONLY", default_value = "all")]
     pub only: String,

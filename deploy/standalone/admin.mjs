@@ -62,7 +62,7 @@ export async function setup(ask, print = console.log, directory = root) {
   ];
   print("\nВеб-клиент  " + origin + "/app/");
   print("Голос       " + (local ? "ws://" : "wss://") + host + ":" + voice + "  ·  7881 TCP, 7882 UDP");
-  print(local ? "Доступ только с этого компьютера." : "Публичный доступ. Регистрация открыта.");
+  print(local ? "Доступ только с этого компьютера." : "Публичный доступ. Регистрация открыта. До запуска укажите данные оператора и ссылку на политику в .env или закройте регистрацию через NEOSHARD_REGISTRATION_OPEN=false. См. docs/privacy.md.");
   if (!/^(да|д|yes|y)$/i.test((await ask("Записать .env? [д/Н] > ")).trim())) {
     print("Отменено. Файлы не изменены.");
     return;
