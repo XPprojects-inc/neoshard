@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use neoshard_server_common::SharedCtx;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 
 /// State shared by API handlers.
 #[derive(Clone)]
@@ -59,7 +59,8 @@ pub fn router(st: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any)
+        // Browsers require Authorization to be named explicitly, even with "*".
+        .allow_headers(AllowHeaders::mirror_request())
         .expose_headers([axum::http::header::RETRY_AFTER]);
     Router::new()
         .nest("/api/v1", routes::v1())

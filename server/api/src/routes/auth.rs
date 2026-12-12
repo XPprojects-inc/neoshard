@@ -9,6 +9,7 @@ use neoshard_server_common::auth::{self, totp};
 use neoshard_server_common::repo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::{PgConnection, Postgres, Transaction};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult, bad};
@@ -52,7 +53,13 @@ fn device(headers: &HeaderMap, explicit: Option<String>) -> String {
         .collect()
 }
 
-async fn create_session(st: &AppState, user_id: u64, device: &str, ip: &str) -> ApiResult<String> {
+async fn create_session(
+    st: &AppState,
+    db: &mut PgConnection,
+    user_id: u64,
+    device: &str,
+    ip: &str,
+) -> ApiResult<String> {
     let (token, hash) = auth::new_token("ns_");
     sqlx::query!(
         "INSERT INTO sessions (id, user_id, token_hash, device, ip, expires_at) VALUES ($1, $2, $3, $4, $5, now() + interval '180 days')",
@@ -62,9 +69,68 @@ async fn create_session(st: &AppState, user_id: u64, device: &str, ip: &str) -> 
         device,
         ip
     )
-    .execute(&st.ctx.db)
+    .execute(db)
     .await?;
     Ok(token)
+}
+
+/// Serialize sign-in and credential changes on the user row, before locking
+/// tickets or sessions. Recheck any password verified outside the transaction.
+async fn lock_account(db: &mut PgConnection, id: i64, hash: Option<&str>) -> ApiResult<bool> {
+    sqlx::query_scalar(
+        "SELECT mfa_enabled FROM users
+         WHERE id = $1 AND deleted_at IS NULL AND NOT bot AND instance = ''
+           AND ($2::text IS NULL OR password_hash = $2) FOR UPDATE",
+    )
+    .bind(id)
+    .bind(hash)
+    .fetch_optional(db)
+    .await?
+    .ok_or(ApiError::InvalidCredentials)
+}
+
+async fn begin_change(
+    st: &AppState,
+    a: Auth,
+    hash: Option<&str>,
+) -> ApiResult<Transaction<'static, Postgres>> {
+    let mut tx = st.ctx.db.begin().await?;
+    lock_account(&mut tx, a.id() as i64, hash).await?;
+    // The session could have been revoked while the password was being checked.
+    sqlx::query(
+        "SELECT id FROM sessions WHERE user_id = $1 AND id = $2
+         AND (expires_at IS NULL OR expires_at > now()) FOR UPDATE",
+    )
+    .bind(a.id() as i64)
+    .bind(a.0.session_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    Ok(tx)
+}
+
+/// Pending sign-ins and reset links belong to the previous credentials.
+async fn invalidate_logins(db: &mut PgConnection, id: i64, keep: Option<u64>) -> ApiResult<()> {
+    for sql in [
+        "DELETE FROM mfa_tickets WHERE user_id = $1",
+        "DELETE FROM password_resets WHERE user_id = $1",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *db).await?;
+    }
+    if let Some(current) = keep {
+        sqlx::query!(
+            "DELETE FROM sessions WHERE user_id = $1 AND id <> $2",
+            id,
+            current as i64
+        )
+        .execute(db)
+        .await?;
+    } else {
+        sqlx::query!("DELETE FROM sessions WHERE user_id = $1", id)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn me(st: &AppState, user_id: u64) -> ApiResult<v1::User> {
@@ -143,6 +209,7 @@ async fn register(
         .await
         .map_err(anyhow::Error::from)??;
     let id = st.ctx.id();
+    let mut tx = st.ctx.db.begin().await?;
     let res = sqlx::query!(
         "INSERT INTO users (id, username, display_name, email, password_hash) VALUES ($1, $2, $3, $4, $5)",
         id as i64,
@@ -151,7 +218,7 @@ async fn register(
         email,
         hash
     )
-    .execute(&st.ctx.db)
+    .execute(&mut *tx)
     .await;
     match res {
         Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505") => {
@@ -161,7 +228,9 @@ async fn register(
             other?;
         }
     }
-    let token = create_session(&st, id, &device(&headers, r.device), &ip.to_string()).await?;
+    let dev = device(&headers, r.device);
+    let token = create_session(&st, &mut tx, id, &dev, &ip.to_string()).await?;
+    tx.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(AuthResponse {
@@ -213,6 +282,11 @@ async fn login(
         return Err(ApiError::InvalidCredentials);
     };
     let dev = device(&headers, r.device);
+    let mut tx = st.ctx.db.begin().await?;
+    let enabled = lock_account(&mut tx, u.id, u.password_hash.as_deref()).await?;
+    if enabled != u.mfa_enabled {
+        return Err(ApiError::InvalidCredentials);
+    }
     if u.mfa_enabled {
         let (ticket, th) = auth::new_token("nst_");
         sqlx::query!(
@@ -221,11 +295,14 @@ async fn login(
             u.id,
             dev
         )
-        .execute(&st.ctx.db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         return Ok(Json(json!({ "mfa": true, "ticket": ticket })));
     }
-    let token = create_session(&st, u.id as u64, &dev, &ip.to_string()).await?;
+    let uid = u.id as u64;
+    let token = create_session(&st, &mut tx, uid, &dev, &ip.to_string()).await?;
+    tx.commit().await?;
     Ok(Json(
         json!({ "mfa": false, "token": token, "user": me(&st, u.id as u64).await? }),
     ))
@@ -244,6 +321,18 @@ async fn mfa_totp(
 ) -> ApiResult<Json<AuthResponse>> {
     st.limiter.check(&format!("mfa:{ip}"), rates::AUTH_IP)?;
     let th = auth::hash_token(&r.ticket);
+    let uid: i64 = sqlx::query_scalar(
+        "SELECT user_id FROM mfa_tickets
+         WHERE token_hash = $1 AND expires_at > now() AND attempts < 5",
+    )
+    .bind(&th)
+    .fetch_optional(&st.ctx.db)
+    .await?
+    .ok_or(ApiError::InvalidCredentials)?;
+    let mut tx = st.ctx.db.begin().await?;
+    if !lock_account(&mut tx, uid, None).await? {
+        return Err(ApiError::InvalidCredentials);
+    }
     // Count the attempt atomically; tickets die after 5 attempts.
     let t = sqlx::query!(
         "UPDATE mfa_tickets SET attempts = attempts + 1
@@ -251,30 +340,38 @@ async fn mfa_totp(
          RETURNING user_id, device",
         th
     )
-    .fetch_optional(&st.ctx.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::InvalidCredentials)?;
-    let ok = verify_second_factor(&st, t.user_id as u64, &r.code).await?;
-    if !ok {
+    let user_id = t.user_id as u64;
+    if !verify_second_factor(&st, &mut tx, user_id, &r.code).await? {
+        // A failed code still consumes an attempt.
+        tx.commit().await?;
         return Err(ApiError::InvalidCredentials);
     }
     sqlx::query!("DELETE FROM mfa_tickets WHERE token_hash = $1", th)
-        .execute(&st.ctx.db)
+        .execute(&mut *tx)
         .await?;
-    let token = create_session(&st, t.user_id as u64, &t.device, &ip.to_string()).await?;
+    let token = create_session(&st, &mut tx, user_id, &t.device, &ip.to_string()).await?;
+    tx.commit().await?;
     Ok(Json(AuthResponse {
         token,
-        user: me(&st, t.user_id as u64).await?,
+        user: me(&st, user_id).await?,
     }))
 }
 
 /// TOTP code or one-time backup code.
-async fn verify_second_factor(st: &AppState, user_id: u64, code: &str) -> ApiResult<bool> {
+async fn verify_second_factor(
+    st: &AppState,
+    db: &mut PgConnection,
+    user_id: u64,
+    code: &str,
+) -> ApiResult<bool> {
     let enc = sqlx::query_scalar!(
         "SELECT mfa_secret_enc FROM users WHERE id = $1 AND mfa_enabled",
         user_id as i64
     )
-    .fetch_optional(&st.ctx.db)
+    .fetch_optional(&mut *db)
     .await?
     .flatten();
     let Some(enc) = enc else { return Ok(false) };
@@ -292,7 +389,7 @@ async fn verify_second_factor(st: &AppState, user_id: u64, code: &str) -> ApiRes
             user_id as i64,
             step as i64
         )
-        .fetch_optional(&st.ctx.db)
+        .fetch_optional(db)
         .await?;
         return Ok(fresh.is_some());
     }
@@ -302,14 +399,14 @@ async fn verify_second_factor(st: &AppState, user_id: u64, code: &str) -> ApiRes
         user_id as i64,
         auth::hash_token(&normalized)
     )
-    .fetch_optional(&st.ctx.db)
+    .fetch_optional(db)
     .await?;
     Ok(used.is_some())
 }
 
 /// Re-authentication for sensitive actions. Failures are limited per account, so a
 /// stolen session token cannot be used to guess the password.
-async fn check_password(st: &AppState, user_id: u64, password: &str) -> ApiResult<()> {
+async fn check_password(st: &AppState, user_id: u64, password: &str) -> ApiResult<String> {
     let key = format!("reauth:{user_id}");
     if st.limiter.is_limited(&key, rates::REAUTH_FAILURES) {
         return Err(ApiError::RateLimited(std::time::Duration::from_secs(300)));
@@ -320,15 +417,16 @@ async fn check_password(st: &AppState, user_id: u64, password: &str) -> ApiResul
     )
     .fetch_one(&st.ctx.db)
     .await?;
-    let has_password = stored.is_some();
-    let hash = stored.unwrap_or_else(|| auth::dummy_hash().to_string());
+    let hash = stored
+        .clone()
+        .unwrap_or_else(|| auth::dummy_hash().to_string());
     let pw = password.to_string();
     let ok = tokio::task::spawn_blocking(move || auth::verify_password(&hash, &pw))
         .await
         .map_err(anyhow::Error::from)?;
     // Accounts without a password (bots, federated shadows) never pass, whatever is sent.
-    if ok && has_password {
-        Ok(())
+    if ok {
+        stored.ok_or(ApiError::InvalidCredentials)
     } else {
         let _ = st.limiter.check(&key, rates::REAUTH_FAILURES);
         Err(ApiError::InvalidCredentials)
@@ -338,17 +436,18 @@ async fn check_password(st: &AppState, user_id: u64, password: &str) -> ApiResul
 /// When 2FA is on, sensitive actions also need a current code.
 async fn require_second_factor_if_enabled(
     st: &AppState,
+    db: &mut PgConnection,
     user_id: u64,
     code: Option<&str>,
-) -> ApiResult<()> {
+) -> ApiResult<bool> {
     let mfa = sqlx::query_scalar!(
         "SELECT mfa_enabled FROM users WHERE id = $1",
         user_id as i64
     )
-    .fetch_one(&st.ctx.db)
+    .fetch_one(&mut *db)
     .await?;
     if !mfa {
-        return Ok(());
+        return Ok(false);
     }
     let key = format!("reauth:{user_id}");
     if st.limiter.is_limited(&key, rates::REAUTH_FAILURES) {
@@ -357,8 +456,8 @@ async fn require_second_factor_if_enabled(
     let Some(code) = code else {
         return Err(bad("2FA code required"));
     };
-    if verify_second_factor(st, user_id, code).await? {
-        Ok(())
+    if verify_second_factor(st, db, user_id, code).await? {
+        Ok(true)
     } else {
         let _ = st.limiter.check(&key, rates::REAUTH_FAILURES);
         Err(ApiError::InvalidCredentials)
@@ -368,7 +467,8 @@ async fn require_second_factor_if_enabled(
 // ------------------------------------------------------------------ TOTP management
 
 async fn totp_setup(State(st): State<AppState>, a: Auth) -> ApiResult<Json<serde_json::Value>> {
-    let u = repo::user(&st.ctx.db, a.id())
+    let mut tx = begin_change(&st, a, None).await?;
+    let u = repo::user(&mut *tx, a.id())
         .await?
         .ok_or(ApiError::NotFound)?;
     if u.mfa_enabled {
@@ -381,8 +481,9 @@ async fn totp_setup(State(st): State<AppState>, a: Auth) -> ApiResult<Json<serde
         a.id() as i64,
         enc
     )
-    .execute(&st.ctx.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Json(json!({
         "secret": totp::base32(&secret),
         "otpauth_url": totp::otpauth_url(&secret, &u.username, "NeoShard"),
@@ -400,21 +501,30 @@ async fn totp_enable(
     a: Auth,
     Json(r): Json<TotpChange>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    check_password(&st, a.id(), &r.password).await?;
+    let hash = check_password(&st, a.id(), &r.password).await?;
+    let mut tx = begin_change(&st, a, Some(&hash)).await?;
     let enc = sqlx::query_scalar!(
         "SELECT mfa_secret_enc FROM users WHERE id = $1 AND NOT mfa_enabled",
         a.id() as i64
     )
-    .fetch_optional(&st.ctx.db)
+    .fetch_optional(&mut *tx)
     .await?
     .flatten()
     .ok_or(bad("call /auth/mfa/totp/setup first"))?;
     let secret =
         auth::decrypt_secret(&st.ctx.secret_key, &enc).ok_or_else(|| anyhow::anyhow!("decrypt"))?;
-    if !totp::verify(&secret, &r.code) {
+    let now = (repo::now_ms() / 1000) as u64;
+    let Some(step) = totp::matching_step(&secret, &r.code, now) else {
+        let key = format!("reauth:{}", a.id());
+        let _ = st.limiter.check(&key, rates::REAUTH_FAILURES);
         return Err(ApiError::InvalidCredentials);
-    }
-    let mut tx = st.ctx.db.begin().await?;
+    };
+    // The setup code is consumed as part of enabling the new secret.
+    sqlx::query("UPDATE users SET mfa_last_step = $2 WHERE id = $1")
+        .bind(a.id() as i64)
+        .bind(step as i64)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query!(
         "UPDATE users SET mfa_enabled = TRUE, updated_at = now() WHERE id = $1",
         a.id() as i64
@@ -445,14 +555,7 @@ async fn totp_enable(
         .await?;
         codes.push(code);
     }
-    // Other sessions must re-login with 2FA.
-    sqlx::query!(
-        "DELETE FROM sessions WHERE user_id = $1 AND id <> $2",
-        a.id() as i64,
-        a.0.session_id as i64
-    )
-    .execute(&mut *tx)
-    .await?;
+    invalidate_logins(&mut tx, a.id() as i64, Some(a.0.session_id)).await?;
     tx.commit().await?;
     st.revoke_sessions(a.id(), vec![], true, a.0.session_id);
     Ok(Json(json!({ "backup_codes": codes })))
@@ -463,17 +566,28 @@ async fn totp_disable(
     a: Auth,
     Json(r): Json<TotpChange>,
 ) -> ApiResult<StatusCode> {
-    check_password(&st, a.id(), &r.password).await?;
-    require_second_factor_if_enabled(&st, a.id(), Some(&r.code)).await?;
+    let hash = check_password(&st, a.id(), &r.password).await?;
+    let mut tx = begin_change(&st, a, Some(&hash)).await?;
+    let enabled = require_second_factor_if_enabled(&st, &mut tx, a.id(), Some(&r.code)).await?;
+    if !enabled {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     sqlx::query!("UPDATE users SET mfa_enabled = FALSE, mfa_secret_enc = NULL, updated_at = now() WHERE id = $1", a.id() as i64)
-        .execute(&st.ctx.db)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE users SET mfa_last_step = NULL WHERE id = $1")
+        .bind(a.id() as i64)
+        .execute(&mut *tx)
         .await?;
     sqlx::query!(
         "DELETE FROM mfa_backup_codes WHERE user_id = $1",
         a.id() as i64
     )
-    .execute(&st.ctx.db)
+    .execute(&mut *tx)
     .await?;
+    invalidate_logins(&mut tx, a.id() as i64, Some(a.0.session_id)).await?;
+    tx.commit().await?;
+    st.revoke_sessions(a.id(), vec![], true, a.0.session_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -541,8 +655,7 @@ async fn change_password(
     a: Auth,
     Json(r): Json<ChangePassword>,
 ) -> ApiResult<StatusCode> {
-    check_password(&st, a.id(), &r.password).await?;
-    require_second_factor_if_enabled(&st, a.id(), r.code.as_deref()).await?;
+    let current = check_password(&st, a.id(), &r.password).await?;
     if !auth::password_ok(&r.new_password) {
         return Err(bad("password must be 8-128 characters"));
     }
@@ -550,20 +663,17 @@ async fn change_password(
     let hash = tokio::task::spawn_blocking(move || auth::hash_password(&pw))
         .await
         .map_err(anyhow::Error::from)??;
+    let mut tx = begin_change(&st, a, Some(&current)).await?;
+    require_second_factor_if_enabled(&st, &mut tx, a.id(), r.code.as_deref()).await?;
     sqlx::query!(
         "UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1",
         a.id() as i64,
         hash
     )
-    .execute(&st.ctx.db)
+    .execute(&mut *tx)
     .await?;
-    sqlx::query!(
-        "DELETE FROM sessions WHERE user_id = $1 AND id <> $2",
-        a.id() as i64,
-        a.0.session_id as i64
-    )
-    .execute(&st.ctx.db)
-    .await?;
+    invalidate_logins(&mut tx, a.id() as i64, Some(a.0.session_id)).await?;
+    tx.commit().await?;
     st.revoke_sessions(a.id(), vec![], true, a.0.session_id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -628,10 +738,11 @@ async fn recover_confirm(
         return Err(bad("password must be 8-128 characters"));
     }
     let th = auth::hash_token(&r.token);
-    let row = sqlx::query!(
-        "UPDATE password_resets SET used_at = now() WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING user_id",
-        th
+    let uid: i64 = sqlx::query_scalar(
+        "SELECT user_id FROM password_resets
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()",
     )
+    .bind(&th)
     .fetch_optional(&st.ctx.db)
     .await?
     .ok_or(ApiError::InvalidCredentials)?;
@@ -639,16 +750,25 @@ async fn recover_confirm(
     let hash = tokio::task::spawn_blocking(move || auth::hash_password(&pw))
         .await
         .map_err(anyhow::Error::from)??;
+    // Resetting the password leaves the enrolled second factor intact.
+    let mut tx = st.ctx.db.begin().await?;
+    lock_account(&mut tx, uid, None).await?;
+    let row = sqlx::query!(
+        "UPDATE password_resets SET used_at = now() WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING user_id",
+        th
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::InvalidCredentials)?;
     sqlx::query!(
         "UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1",
         row.user_id,
         hash
     )
-    .execute(&st.ctx.db)
+    .execute(&mut *tx)
     .await?;
-    sqlx::query!("DELETE FROM sessions WHERE user_id = $1", row.user_id)
-        .execute(&st.ctx.db)
-        .await?;
+    invalidate_logins(&mut tx, row.user_id, None).await?;
+    tx.commit().await?;
     st.revoke_sessions(row.user_id as u64, vec![], true, 0);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -668,18 +788,18 @@ async fn delete_account(
     a: Auth,
     Json(r): Json<DeleteReq>,
 ) -> ApiResult<StatusCode> {
-    check_password(&st, a.id(), &r.password).await?;
-    require_second_factor_if_enabled(&st, a.id(), r.code.as_deref()).await?;
+    let current = check_password(&st, a.id(), &r.password).await?;
+    let mut tx = begin_change(&st, a, Some(&current)).await?;
+    require_second_factor_if_enabled(&st, &mut tx, a.id(), r.code.as_deref()).await?;
     let owns = sqlx::query_scalar!(
         r#"SELECT count(*) AS "c!" FROM guilds WHERE owner_id = $1"#,
         a.id() as i64
     )
-    .fetch_one(&st.ctx.db)
+    .fetch_one(&mut *tx)
     .await?;
     if owns > 0 {
         return Err(ApiError::Conflict("transfer or delete your guilds first"));
     }
-    let mut tx = st.ctx.db.begin().await?;
     sqlx::query!(
         "UPDATE users SET username = 'deleted_' || id::text, display_name = '', email = NULL, password_hash = NULL,
                 avatar = '', mfa_secret_enc = NULL, mfa_enabled = FALSE, custom_status = '', deleted_at = now(),
@@ -691,8 +811,8 @@ async fn delete_account(
     )
     .execute(&mut *tx)
     .await?;
+    invalidate_logins(&mut tx, a.id() as i64, None).await?;
     for q in [
-        "DELETE FROM sessions WHERE user_id = $1",
         "DELETE FROM members WHERE user_id = $1",
         "DELETE FROM mls_key_packages WHERE user_id = $1",
         "DELETE FROM push_subscriptions WHERE user_id = $1",

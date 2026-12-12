@@ -2457,11 +2457,12 @@ dependencies = [
 
 [[package]]
 name = "neoshard-core"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
  "getrandom 0.2.17",
+ "http",
  "neoshard-proto",
  "nnnoiseless",
  "openmls",
@@ -2480,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-desktop"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "neoshard-core",
  "prost",
@@ -2492,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-proto"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "bitflags 2.13.2",
  "pbjson",

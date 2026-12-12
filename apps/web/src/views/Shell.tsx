@@ -2,17 +2,18 @@ import { ChannelType, ConnectionState, Permission, Status, hasPermission, type C
 import { Button, createContextMenu, createReorder, IconButton, Menu, Modal, Popover, TextField, toast, Tooltip, type MenuItem } from "@neoshard/ui";
 import { createEffect, createMemo, createResource, createSignal, For, lazy, onCleanup, onMount, Show, Suspense } from "solid-js";
 
+import config from "../../neoshard.config.json";
 import { activeCustom, copy, ensureUsers, loadGuildMembers, openDm, roleColor, select, setMyPresence, STATUS_LABEL, statusName } from "../actions";
 import { ArrowLeft, ChevronDown, ChevronRight, Copy, Hash, MessageSquarePlus, Headphones, HeadphoneOff, Lock, LogOut, Megaphone, MessageSquare, Mic, MicOff, Pencil, Phone, Pin, Plus, Settings, Smile, UserPlus, Users, Volume2 } from "../icons";
 import { Markdown } from "../markdown";
 import { notify } from "../notifications";
-import { forwardToPlugins, startInstalledPlugins } from "../plugins/host";
+import { forwardToPlugins, startInstalledPlugins, stopAllPlugins } from "../plugins/host";
 import { prefs, setPref, toggleCategory } from "../prefs";
 import { TagChip, UserAvatar, UserName } from "../profile/components";
 import { CustomStatusModal } from "../profile/CustomStatus";
 import { currentGuild, openProfile } from "../profile/data";
 import { ProfileLayer } from "../profile/ProfileLayer";
-import { api, asset, core, observeUpdates, setGuildOrder, setState, sid, state, type GuildView, type Id } from "../state";
+import { api, asset, core, observeUpdates, setGuildOrder, sid, state, type GuildView, type Id } from "../state";
 import { snowflakeTime } from "../time";
 import { Lightbox } from "./Attachments";
 import { FriendsPage, pendingIncoming, relationshipItems } from "./Friends";
@@ -677,9 +678,14 @@ function GroupDmModal(props: { open: boolean; onClose: () => void }) {
 
 export default function Shell() {
   onMount(() => {
-    startInstalledPlugins();
+    if (config.features.plugins) startInstalledPlugins();
+    onCleanup(() => {
+      observeUpdates(undefined);
+      stopAllPlugins();
+      setSettingsOpen(undefined);
+    });
     observeUpdates((u) => {
-      forwardToPlugins(u);
+      if (config.features.plugins) forwardToPlugins(u);
       notify(u);
     });
   });
@@ -718,7 +724,7 @@ export default function Shell() {
   const back = () => {
     setVoiceChannel(undefined);
     setMobileMembers(false);
-    setState("selection", "channel", undefined);
+    select(state.selection.guild);
   };
   let shellEl!: HTMLDivElement;
   onMount(() => installRipples(shellEl));
@@ -750,7 +756,8 @@ export default function Shell() {
         </Show>
         <Show when={banner()}>
           <div class="conn-banner" role="status">
-            {banner()}
+            {banner()}{" "}
+            <button class="conn-retry" onClick={() => openSettings("connection")}>Диагностика</button>
             <Show when={state.connection.state === ConnectionState.DISCONNECTED}>
               {" "}
               <button class="conn-retry" onClick={() => location.reload()}>Обновить</button>
@@ -899,7 +906,9 @@ function MobileYou(props: { onSettings: (t: SettingsTab) => void }) {
     ["appearance", "Внешний вид"],
     ["voice", "Голос и видео"],
     ["notifications", "Уведомления"],
+    ["connection", "Соединение"],
   ];
+  if (config.features.plugins) rows.push(["plugins", "Плагины"]);
   return (
     <section class="m3-you" aria-label="Вы">
       <button class="m3-you-card m3-tap" onClick={() => openProfile({ userId: sid(me()?.id ?? 0n), full: true })}>

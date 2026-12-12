@@ -410,3 +410,8 @@ button.att-file { all: unset; box-sizing: border-box; display: flex; align-items
 .auth-server button:hover { text-decoration: underline; }
 .auth-server button:focus-visible { outline: 2px solid var(--ns-focus); outline-offset: 2px; border-radius: 4px; }
 .auth-hint { margin: -4px 0 0; font-size: 13px; color: var(--ns-text-muted); }
+
+.operator-notice { display: grid; gap: 6px; min-width: 0; padding: 12px; border: 1px solid var(--ns-border); border-radius: var(--ns-radius-md); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.operator-notice a, .operator-notice button { color: var(--ns-link); }
+.operator-notice button { background: transparent; padding: 0; border: 0; font: inherit; text-align: left; cursor: pointer; }
+.operator-notice strong[role="alert"] { color: var(--ns-danger); }

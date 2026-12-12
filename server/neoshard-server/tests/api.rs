@@ -4,11 +4,34 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Gw, id, spawn};
+use common::{Gw, Server, id, spawn};
 use neoshard_proto::permissions::Permissions as P;
 use neoshard_proto::v1::{self, event::Kind, gateway_frame::Kind as F};
 use reqwest::Method;
-use serde_json::json;
+use serde_json::{Value, json};
+
+#[sqlx::test(migrations = "../migrations")]
+async fn cross_origin_guild_creation_allows_bearer_auth(pool: sqlx::PgPool) {
+    let s = spawn(pool).await;
+    let requested = "authorization,content-type";
+    let preflight = s
+        .http
+        .request(Method::OPTIONS, s.url("/guilds"))
+        .header("origin", "https://client.example")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", requested)
+        .send()
+        .await
+        .unwrap();
+    assert!(preflight.status().is_success());
+    let headers = preflight.headers();
+    assert_eq!(headers["access-control-allow-origin"], "*");
+    let allowed = headers["access-control-allow-headers"].to_str().unwrap();
+    for name in requested.split(',') {
+        let mut fields = allowed.split(',').map(str::trim);
+        assert!(fields.any(|h| h.eq_ignore_ascii_case(name)));
+    }
+}
 
 #[sqlx::test(migrations = "../migrations")]
 async fn register_login_and_sessions(pool: sqlx::PgPool) {
@@ -125,7 +148,7 @@ async fn totp_two_factor(pool: sqlx::PgPool) {
         .post(
             "/auth/mfa/totp/enable",
             &tok,
-            json!({ "code": "000000", "password": "correct horse battery" }),
+            json!({ "code": "invalid", "password": "correct horse battery" }),
         )
         .await;
     assert_eq!(st, 401, "wrong code must fail: {v}");
@@ -158,10 +181,10 @@ async fn totp_two_factor(pool: sqlx::PgPool) {
             Method::POST,
             "/auth/mfa/totp",
             None,
-            Some(json!({ "ticket": ticket, "code": "123456" })),
+            Some(json!({ "ticket": ticket, "code": code })),
         )
         .await;
-    assert_eq!(st, 401);
+    assert_eq!(st, 401, "the setup code was already consumed");
     // Next step's code is accepted (±1 window); the same code cannot be replayed.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -244,6 +267,163 @@ fn base32_decode(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+const PASSWORD: &str = "correct horse battery";
+const CHANGED: &str = "new account password";
+
+async fn login_alice(s: &Server, password: &str) -> Value {
+    let body = json!({ "login": "alice", "password": password });
+    let (status, data) = s.call(Method::POST, "/auth/login", None, Some(body)).await;
+    assert_eq!(status, 200);
+    data
+}
+
+async fn enable_totp(s: &Server, token: &str) -> Value {
+    let (status, setup) = s.post("/auth/mfa/totp/setup", token, json!({})).await;
+    assert_eq!(status, 200);
+    let secret = base32_decode(setup["secret"].as_str().unwrap());
+    let code = neoshard_server_common::auth::totp::current_code(&secret);
+    let body = json!({ "code": code, "password": PASSWORD });
+    let (status, data) = s.post("/auth/mfa/totp/enable", token, body).await;
+    assert_eq!(status, 200);
+    data["backup_codes"].clone()
+}
+
+async fn second_step(s: &Server, login: &Value, code: &Value) -> (u16, Value) {
+    assert_eq!(login["mfa"], true);
+    assert!(login.get("token").is_none());
+    let body = json!({ "ticket": login["ticket"], "code": code });
+    let path = "/auth/mfa/totp";
+    s.call(Method::POST, path, None, Some(body)).await
+}
+
+/// Prepare the same one-time link as the mailer without needing an SMTP server.
+async fn reset_link(s: &Server, uid: &str) -> Value {
+    let (token, hash) = neoshard_server_common::auth::new_token("nsr_");
+    sqlx::query(
+        "INSERT INTO password_resets (token_hash, user_id, expires_at)
+         VALUES ($1, $2, now() + interval '30 minutes')",
+    )
+    .bind(hash)
+    .bind(uid.parse::<i64>().unwrap())
+    .execute(&s.ctx.db)
+    .await
+    .unwrap();
+    json!({ "token": token, "password": CHANGED })
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn password_change_preserves_current_session_and_revokes_others(pool: sqlx::PgPool) {
+    let s = spawn(pool).await;
+    let (token, uid) = s.register("alice").await;
+    let other = login_alice(&s, PASSWORD).await;
+    let other = other["token"].as_str().unwrap();
+    let link = reset_link(&s, &uid).await;
+    let mut gw = s.gateway(other).await;
+    let body = json!({ "password": PASSWORD, "new_password": CHANGED });
+    let (status, _) = s.post("/auth/password", &token, body).await;
+    assert_eq!(status, 204);
+    assert_revoked(&mut gw).await;
+    assert_eq!(s.get("/users/@me", other).await.0, 401);
+    assert_eq!(s.get("/users/@me", &token).await.0, 200);
+    let reset = "/auth/recover/confirm";
+    let (status, _) = s.call(Method::POST, reset, None, Some(link)).await;
+    assert_eq!(status, 401);
+    let old = json!({ "login": "alice", "password": PASSWORD });
+    let (status, _) = s.call(Method::POST, "/auth/login", None, Some(old)).await;
+    assert_eq!(status, 401);
+    assert_eq!(login_alice(&s, CHANGED).await["mfa"], false);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn password_change_keeps_totp_and_cancels_pending_logins(pool: sqlx::PgPool) {
+    let s = spawn(pool).await;
+    let (token, _) = s.register("alice").await;
+    let codes = enable_totp(&s, &token).await;
+    let pending = login_alice(&s, PASSWORD).await;
+    let path = "/auth/password";
+    let mut body = json!({ "password": PASSWORD, "new_password": CHANGED });
+    assert_eq!(s.post(path, &token, body.clone()).await.0, 400);
+    body["code"] = codes[0].clone();
+    body["new_password"] = json!("short");
+    assert_eq!(s.post(path, &token, body.clone()).await.0, 400);
+    // The failed validation did not spend the backup code.
+    body["new_password"] = json!(CHANGED);
+    assert_eq!(s.post(path, &token, body).await.0, 204);
+    assert_eq!(second_step(&s, &pending, &codes[1]).await.0, 401);
+    let login = login_alice(&s, CHANGED).await;
+    assert_eq!(second_step(&s, &login, &codes[1]).await.0, 200);
+    assert_eq!(second_step(&s, &login, &codes[2]).await.0, 401);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn toggling_totp_revokes_other_sessions(pool: sqlx::PgPool) {
+    let s = spawn(pool).await;
+    let (token, _) = s.register("alice").await;
+    let old = login_alice(&s, PASSWORD).await;
+    let old = old["token"].as_str().unwrap();
+    let codes = enable_totp(&s, &token).await;
+    assert_eq!(s.get("/users/@me", old).await.0, 401);
+    let login = login_alice(&s, PASSWORD).await;
+    let (status, second) = second_step(&s, &login, &codes[0]).await;
+    assert_eq!(status, 200);
+    let second = second["token"].as_str().unwrap();
+    let path = "/auth/mfa/totp/disable";
+    let body = json!({ "password": PASSWORD, "code": codes[1] });
+    assert_eq!(s.post(path, &token, body).await.0, 204);
+    assert_eq!(s.get("/users/@me", second).await.0, 401);
+    assert_eq!(login_alice(&s, PASSWORD).await["mfa"], false);
+    let fresh = enable_totp(&s, &token).await;
+    let login = login_alice(&s, PASSWORD).await;
+    assert_eq!(second_step(&s, &login, &codes[2]).await.0, 401);
+    assert_eq!(second_step(&s, &login, &fresh[0]).await.0, 200);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn recovery_keeps_totp_and_expires_previous_links_and_tickets(pool: sqlx::PgPool) {
+    let s = spawn(pool).await;
+    let (token, uid) = s.register("alice").await;
+    let codes = enable_totp(&s, &token).await;
+    let pending = login_alice(&s, PASSWORD).await;
+    let first = reset_link(&s, &uid).await;
+    let second = reset_link(&s, &uid).await;
+    let path = "/auth/recover/confirm";
+    let (status, _) = s.call(Method::POST, path, None, Some(first.clone())).await;
+    assert_eq!(status, 204);
+    for link in [first, second] {
+        let (status, _) = s.call(Method::POST, path, None, Some(link)).await;
+        assert_eq!(status, 401);
+    }
+    assert_eq!(s.get("/users/@me", &token).await.0, 401);
+    assert_eq!(second_step(&s, &pending, &codes[0]).await.0, 401);
+    let login = login_alice(&s, CHANGED).await;
+    assert_eq!(second_step(&s, &login, &codes[0]).await.0, 200);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn deletion_clears_pending_sign_ins_and_resets(pool: sqlx::PgPool) {
+    let s = spawn(pool).await;
+    let (token, uid) = s.register("alice").await;
+    let codes = enable_totp(&s, &token).await;
+    let login = login_alice(&s, PASSWORD).await;
+    assert!(login["ticket"].is_string());
+    let link = reset_link(&s, &uid).await;
+    assert!(link["token"].is_string());
+    let body = json!({ "password": PASSWORD, "code": codes[0] });
+    let (status, _) = s.post("/users/@me/delete", &token, body).await;
+    assert_eq!(status, 204);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM mfa_tickets WHERE user_id = $1)
+              + (SELECT count(*) FROM password_resets WHERE user_id = $1)
+              + (SELECT count(*) FROM mfa_backup_codes WHERE user_id = $1)
+              + (SELECT count(*) FROM sessions WHERE user_id = $1)",
+    )
+    .bind(uid.parse::<i64>().unwrap())
+    .fetch_one(&s.ctx.db)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
 }
 
 #[sqlx::test(migrations = "../migrations")]
@@ -1170,6 +1350,22 @@ async fn revoked_sessions_are_disconnected(pool: sqlx::PgPool) {
         .to_string();
     let (st, _) = s.delete(&format!("/sessions/{other}"), &alice).await;
     assert_eq!(st, 204);
+    assert_revoked(&mut gw).await;
+    // And the token is dead for REST and for a new Identify.
+    let (st, _) = s.get("/users/@me", &second).await;
+    assert_eq!(st, 401);
+    let (none, _) = Gw::open(
+        s.addr,
+        F::Identify(v1::Identify {
+            token: second,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(none.is_none());
+}
+
+async fn assert_revoked(gw: &mut Gw) {
     let err = loop {
         match gw.frame(Duration::from_secs(5)).await {
             Some(v1::GatewayFrame {
@@ -1184,18 +1380,6 @@ async fn revoked_sessions_are_disconnected(pool: sqlx::PgPool) {
         gw.frame(Duration::from_secs(3)).await.is_none(),
         "connection is closed"
     );
-    // And the token is dead for REST and for a new Identify.
-    let (st, _) = s.get("/users/@me", &second).await;
-    assert_eq!(st, 401);
-    let (none, _) = Gw::open(
-        s.addr,
-        F::Identify(v1::Identify {
-            token: second,
-            ..Default::default()
-        }),
-    )
-    .await;
-    assert!(none.is_none());
 }
 
 #[sqlx::test(migrations = "../migrations")]

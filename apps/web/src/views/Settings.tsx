@@ -5,17 +5,23 @@ import { applyTheme, Avatar, builtinThemes, Button, Modal, parseTheme, Switch, T
 import { createResource, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 
+import config from "../../neoshard.config.json";
 import { copy, statusName } from "../actions";
-import { Bell, Headphones, Keyboard, Lock, LogOut, MonitorSmartphone, Palette, Shield, Sparkles, UserIcon, X } from "../icons";
-import { installPlugin, listPlugins, removePlugin, stopAllPlugins } from "../plugins/host";
+import { Bell, Globe, Headphones, Keyboard, Lock, LogOut, MonitorSmartphone, Palette, Shield, Sparkles, UserIcon, X } from "../icons";
+import { stopAllPlugins } from "../plugins/host";
+import { PluginManager } from "../plugins/PluginManager";
+import { newPasswordError, SecondFactorField } from "./Auth";
+import { instanceUrl } from "../instance";
+import { OperatorNotice } from "./OperatorNotice";
+import { Diagnostics } from "./Diagnostics";
 import { prefs, setPref } from "../prefs";
 import { cssUrl, UserAvatar } from "../profile/components";
 import { hex } from "../profile/cosmetics";
 import { fetchProfile } from "../profile/data";
 import { ProfileEditor } from "../profile/ProfileEditor";
-import { api, asset, core, sid, state } from "../state";
+import { api, asset, core, setState, sid, state } from "../state";
 
-export type SettingsTab = "account" | "profiles" | "security" | "privacy" | "devices" | "appearance" | "voice" | "notifications" | "keybinds" | "plugins";
+export type SettingsTab = "account" | "profiles" | "security" | "privacy" | "devices" | "appearance" | "voice" | "notifications" | "keybinds" | "plugins" | "connection";
 type Tab = SettingsTab;
 
 interface SessionRow {
@@ -44,6 +50,7 @@ const NAV: Array<{ group: string; items: Array<[Tab, string, () => JSX.Element]>
       ["voice", "Голос и видео", () => <Headphones size={16} />],
       ["notifications", "Уведомления", () => <Bell size={16} />],
       ["keybinds", "Сочетания клавиш", () => <Keyboard size={16} />],
+      ["connection", "Соединение", () => <Globe size={16} />],
       ["plugins", "Плагины", () => <Sparkles size={16} />],
     ],
   },
@@ -58,7 +65,8 @@ export function SettingsModal(props: { open: boolean; onClose: () => void; initi
 }
 
 function SettingsLayer(props: { onClose: () => void; initial?: Tab }) {
-  const [tab, setTab] = createSignal<Tab>(props.initial ?? "account");
+  const initial = props.initial === "plugins" && !config.features.plugins ? "account" : props.initial;
+  const [tab, setTab] = createSignal<Tab>(initial ?? "account");
   let root!: HTMLDivElement;
   const prev = document.activeElement as HTMLElement | null;
   const onKey = (e: KeyboardEvent) => {
@@ -91,7 +99,7 @@ function SettingsLayer(props: { onClose: () => void; initial?: Tab }) {
               {(g) => (
                 <>
                   <h2>{g.group}</h2>
-                  <For each={g.items}>
+                  <For each={g.items.filter(([id]) => id !== "plugins" || config.features.plugins)}>
                     {([id, label, icon]) => (
                       <button class="settings-nav-item" aria-current={tab() === id ? "page" : undefined} onClick={() => setTab(id)}>
                         {icon()}
@@ -107,7 +115,7 @@ function SettingsLayer(props: { onClose: () => void; initial?: Tab }) {
               <LogOut size={16} />
               Выйти
             </button>
-            <p class="settings-version">NeoShard · веб-клиент</p>
+            <p class="settings-version">NeoShard · {__APP_VERSION__}</p>
           </div>
         </nav>
         <main class="settings-content">
@@ -125,7 +133,8 @@ function SettingsLayer(props: { onClose: () => void; initial?: Tab }) {
             {page("voice", "Голос и видео", () => <VoiceSettings />)}
             {page("notifications", "Уведомления", () => <Notifications />)}
             {page("keybinds", "Сочетания клавиш", () => <Keybinds />)}
-            {page("plugins", "Плагины", () => <Plugins />)}
+            {page("connection", "Диагностика соединения", () => <Diagnostics />)}
+            {config.features.plugins && page("plugins", "Плагины", () => <PluginManager />)}
           </div>
           <div class="settings-close">
             <button class="settings-close-btn" aria-label="Закрыть настройки (Esc)" onClick={props.onClose}>
@@ -160,7 +169,6 @@ function Account(props: { onTab: (t: Tab) => void }) {
     if (p?.theme_colors?.length === 2) return `linear-gradient(120deg, ${hex(p.theme_colors[0])}, ${hex(p.theme_colors[1])})`;
     return undefined;
   };
-  const [pw, setPw] = createSignal(false);
   const [del, setDel] = createSignal(false);
   return (
     <div class="settings-page">
@@ -199,114 +207,213 @@ function Account(props: { onTab: (t: Tab) => void }) {
           </div>
         </div>
       </div>
-      <h2 class="settings-h2">Пароль и вход</h2>
-      <div>
-        <Button variant="secondary" onClick={() => setPw(true)}>Сменить пароль</Button>
-      </div>
+      <CloudPassword />
+      <OperatorNotice instance={instanceUrl()} />
       <h2 class="settings-h2">Удаление аккаунта</h2>
       <p class="pe-hint">Профиль, почта, ключи и сеансы удаляются. Ваши сообщения остаются в беседах, но привязываются к анонимному аккаунту.</p>
       <div>
         <Button variant="danger" onClick={() => setDel(true)}>Удалить аккаунт</Button>
       </div>
-      <PasswordModal open={pw()} onClose={() => setPw(false)} />
-      <DeleteModal open={del()} onClose={() => setDel(false)} />
+      <Show when={del()}><DeleteModal onClose={() => setDel(false)} /></Show>
     </div>
   );
 }
 
-function PasswordModal(props: { open: boolean; onClose: () => void }) {
+function createSecurityRequest() {
+  const [busy, setBusy] = createSignal(false);
+  async function post<T = unknown>(path: string, body: unknown) {
+    if (busy()) return;
+    const user = state.me?.id;
+    if (!user) {
+      toast("Дождитесь подключения к серверу.", "error");
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api<T | null>("POST", path, body);
+      if (state.me?.id !== user) return;
+      if (result.status === 429) toast("Слишком много попыток. Попробуйте позже.", "error");
+      else if (result.status === 0 || result.status >= 500) toast("Проверьте соединение и состояние аккаунта перед повторной попыткой.", "error");
+      else return result;
+    } catch {
+      toast("Не удалось связаться с сервером.", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return { busy, post };
+}
+
+function CloudPassword() {
+  const [show, setShow] = createSignal(false);
+  return (
+    <>
+      <h2 class="settings-h2">Облачный пароль</h2>
+      <p class="pe-hint">Это пароль вашей учётной записи на сервере NeoShard. Он защищает вход на новых устройствах.</p>
+      <div>
+        <Button variant="secondary" onClick={() => setShow(true)}>Сменить пароль</Button>
+      </div>
+      <Show when={show()}><PasswordModal onClose={() => setShow(false)} /></Show>
+    </>
+  );
+}
+
+function PasswordModal(props: { onClose: () => void }) {
   const [old, setOld] = createSignal("");
   const [next, setNext] = createSignal("");
+  const [repeat, setRepeat] = createSignal("");
   const [code, setCode] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
-  const submit = async () => {
-    setBusy(true);
-    const r = await api<{ message?: string }>("POST", "/auth/password", { password: old(), new_password: next(), code: code() || undefined });
-    setBusy(false);
+  const { busy, post } = createSecurityRequest();
+  const ready = () => old() && next() && repeat() && (!state.me?.mfaEnabled || code().trim());
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    if (!ready()) return;
+    const problem = newPasswordError(next(), repeat());
+    if (problem) return toast(problem, "error");
+    const r = await post("/auth/password", { password: old(), new_password: next(), code: code().trim() || undefined });
+    if (!r) return;
     if (r.status === 200 || r.status === 204) {
-      toast("Пароль изменён, остальные сеансы завершены");
+      toast("Облачный пароль изменён. Остальные сеансы завершены.");
       props.onClose();
-    } else toast(r.body?.message ?? "Неверный пароль или код", "error");
+    } else toast("Проверьте текущий пароль и код подтверждения.", "error");
   };
   return (
-    <Modal open={props.open} title="Сменить пароль" onClose={props.onClose}>
-      <TextField label="Текущий пароль" type="password" value={old()} onInput={setOld} autocomplete="current-password" />
-      <TextField label="Новый пароль (от 8 символов)" type="password" value={next()} onInput={setNext} autocomplete="new-password" />
-      <Show when={state.me?.mfaEnabled}>
-        <TextField label="Код 2FA" value={code()} onInput={setCode} inputmode="numeric" autocomplete="one-time-code" />
-      </Show>
-      <Button loading={busy()} disabled={next().length < 8} onClick={submit}>Сохранить</Button>
+    <Modal open title="Сменить облачный пароль" onClose={props.onClose}>
+      <p class="pe-hint">Пароль защищает вход на новых устройствах. После смены пароля все остальные сеансы завершатся.</p>
+      <form class="settings-stack" onSubmit={submit}>
+        <TextField label="Текущий пароль" type="password" value={old()} onInput={setOld} autocomplete="current-password" required />
+        <TextField label="Новый пароль (8–128 символов)" type="password" value={next()} onInput={setNext} autocomplete="new-password" required />
+        <TextField label="Повторите новый пароль" type="password" value={repeat()} onInput={setRepeat} autocomplete="new-password" required />
+        <Show when={state.me?.mfaEnabled}>
+          <SecondFactorField value={code()} onInput={setCode} busy={busy()} />
+        </Show>
+        <Button type="submit" loading={busy()} disabled={!ready()}>Сохранить</Button>
+      </form>
     </Modal>
   );
 }
 
-function DeleteModal(props: { open: boolean; onClose: () => void }) {
+function DeleteModal(props: { onClose: () => void }) {
   const [password, setPassword] = createSignal("");
   const [code, setCode] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const { busy, post } = createSecurityRequest();
   const submit = async () => {
-    setBusy(true);
-    const r = await api<{ message?: string }>("POST", "/users/@me/delete", { password: password(), code: code() || undefined });
-    setBusy(false);
+    const r = await post("/users/@me/delete", { password: password(), code: code().trim() || undefined });
+    if (!r) return;
     if (r.status === 204) {
       stopAllPlugins();
       core().send({ case: "logout", value: {} });
-    } else toast(r.status === 409 ? "Сначала передайте или удалите свои серверы" : (r.body?.message ?? "Неверный пароль или код"), "error");
+    } else toast(r.status === 409 ? "Сначала передайте или удалите свои серверы" : "Проверьте пароль и код подтверждения.", "error");
   };
   return (
-    <Modal open={props.open} title="Удалить аккаунт?" onClose={props.onClose}>
+    <Modal open title="Удалить аккаунт?" onClose={props.onClose}>
       <p style={{ margin: 0 }}>Это нельзя отменить.</p>
-      <TextField label="Пароль" type="password" value={password()} onInput={setPassword} autocomplete="current-password" />
+      <TextField label="Облачный пароль" type="password" value={password()} onInput={setPassword} autocomplete="current-password" />
       <Show when={state.me?.mfaEnabled}>
-        <TextField label="Код 2FA" value={code()} onInput={setCode} inputmode="numeric" />
+        <SecondFactorField value={code()} onInput={setCode} busy={busy()} />
       </Show>
-      <Button variant="danger" loading={busy()} disabled={!password()} onClick={submit}>Удалить навсегда</Button>
+      <Button variant="danger" loading={busy()} disabled={!password() || (state.me?.mfaEnabled && !code().trim())} onClick={submit}>Удалить навсегда</Button>
     </Modal>
   );
 }
 
 function Security() {
-  const [setup, setSetup] = createSignal<{ secret: string; otpauth_url: string }>();
+  const [secret, setSecret] = createSignal("");
+  const [disabling, setDisabling] = createSignal(false);
   const [code, setCode] = createSignal("");
   const [password, setPassword] = createSignal("");
-  const [backup, setBackup] = createSignal<string[]>();
-  const start = async () => {
-    const r = await api<{ secret: string; otpauth_url: string }>("POST", "/auth/mfa/totp/setup", {});
-    if (r.status === 200) setSetup(r.body);
-    else toast("2FA уже включена", "error");
+  const [backup, setBackup] = createSignal<string[]>([]);
+  const { busy, post } = createSecurityRequest();
+  const cancel = () => {
+    if (busy()) return;
+    setSecret("");
+    setDisabling(false);
+    setPassword("");
+    setCode("");
   };
-  const enable = async () => {
-    const r = await api<{ backup_codes: string[] }>("POST", "/auth/mfa/totp/enable", { code: code(), password: password() });
-    if (r.status === 200) {
+  // The account endpoints do not send a UserUpdate. Reflect a confirmed change
+  // immediately so password changes and account deletion ask for the right code.
+  const markEnabled = (enabled: boolean) => setState("me", (me) => me && { ...me, mfaEnabled: enabled });
+  const start = async () => {
+    const r = await post<{ secret: string }>("/auth/mfa/totp/setup", {});
+    if (!r) return;
+    if (r.status === 200 && r.body?.secret) setSecret(r.body.secret);
+    else if (r.status === 409) {
+      markEnabled(true);
+      toast("Двухфакторная аутентификация уже включена.");
+    } else toast("Не удалось получить ключ. Проверьте сеанс.", "error");
+  };
+  const ready = () => password() && (disabling() ? code().trim() : /^\d{6}$/.test(code().trim()));
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    if (!ready() || busy()) return;
+    const disable = disabling();
+    const r = await post<{ backup_codes: string[] }>(`/auth/mfa/totp/${disable ? "disable" : "enable"}`, {
+      password: password(), code: code().trim(),
+    });
+    if (!r) return;
+    if (r.status !== (disable ? 204 : 200)) {
+      setCode("");
+      toast("Проверьте пароль и введите новый код.", "error");
+      return;
+    }
+    markEnabled(!disable);
+    cancel();
+    if (disable) {
+      toast("Двухфакторная аутентификация отключена.");
+    } else if (Array.isArray(r.body?.backup_codes) && r.body.backup_codes.length) {
       setBackup(r.body.backup_codes);
-      setSetup(undefined);
-      toast("Двухфакторная аутентификация включена");
-    } else toast("Неверный код или пароль", "error");
+    } else {
+      toast("Защита включена, но резервные коды не получены. Сохраните доступ к приложению.", "error");
+    }
   };
   return (
     <>
       <h2 class="settings-h2">Двухфакторная аутентификация</h2>
-      <Show when={state.me?.mfaEnabled && !backup()}>
-        <p class="pe-hint">Включена. Для входа нужен код из приложения.</p>
-      </Show>
-      <Show when={!state.me?.mfaEnabled && !setup() && !backup()}>
+      <Show when={state.me?.mfaEnabled} fallback={
+        <>
+          <p class="pe-hint">Для входа после пароля понадобится код из приложения-аутентификатора. При включении защиты остальные сеансы завершатся.</p>
+          <div>
+            <Button variant="secondary" loading={busy() && !secret()} onClick={start}>Настроить приложение-аутентификатор</Button>
+          </div>
+        </>
+      }>
+        <p class="pe-hint">Включена. После пароля введите код из приложения или одноразовый резервный код.</p>
         <div>
-          <Button variant="secondary" onClick={start}>Настроить приложение-аутентификатор</Button>
+          <Button variant="secondary" onClick={() => setDisabling(true)}>Отключить 2FA</Button>
         </div>
       </Show>
-      <Show when={setup()}>
-        <p style={{ margin: 0 }}>Добавьте ключ в приложение (Яндекс Ключ, Aegis, FreeOTP и т.п.):</p>
-        <code class="md-code" style={{ "word-break": "break-all" }}>{setup()!.secret}</code>
-        <TextField label="Код из приложения" value={code()} onInput={setCode} inputmode="numeric" autocomplete="one-time-code" />
-        <TextField label="Пароль" type="password" value={password()} onInput={setPassword} autocomplete="current-password" />
-        <div>
-          <Button onClick={enable}>Включить</Button>
-        </div>
-      </Show>
-      <Show when={backup()}>
-        <p style={{ margin: 0 }}>Резервные коды — сохраните их, каждый работает один раз:</p>
-        <pre class="md-pre">{backup()!.join("\n")}</pre>
-      </Show>
+
+      <Modal open={!!secret() || disabling()} title={disabling() ? "Отключить 2FA?" : "Настроить 2FA"} onClose={cancel}>
+        <form class="settings-stack" onSubmit={submit}>
+          <Show when={disabling()} fallback={
+            <>
+              <p class="pe-hint">Добавьте этот ключ в приложение-аутентификатор. Никому его не передавайте.</p>
+              <code class="md-code" style={{ "overflow-wrap": "anywhere" }}>{secret()}</code>
+              <Button size="sm" variant="secondary" onClick={() => void copy(secret(), "Ключ скопирован")}>Скопировать ключ</Button>
+              <TextField label="Код из приложения" value={code()} onInput={setCode} inputmode="numeric" placeholder="6 цифр" autocomplete="one-time-code" required />
+            </>
+          }>
+            <p class="pe-hint">Для входа будет достаточно пароля. Резервные коды перестанут действовать, остальные сеансы завершатся.</p>
+            <SecondFactorField value={code()} onInput={setCode} busy={busy()} />
+          </Show>
+          <TextField label="Облачный пароль" type="password" value={password()} onInput={setPassword} autocomplete="current-password" required />
+          <div class="pe-row">
+            <Button variant="secondary" disabled={busy()} onClick={cancel}>Отмена</Button>
+            <Button type="submit" variant={disabling() ? "danger" : "primary"} loading={busy()} disabled={!ready()}>
+              {disabling() ? "Отключить защиту" : "Включить 2FA"}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal open={backup().length > 0} title="2FA включена" onClose={() => setBackup([])}>
+        <p class="pe-hint">Сохраните резервные коды в надёжном месте. Каждый заменяет код из приложения один раз. После закрытия окна этот список исчезнет.</p>
+        <pre class="md-pre">{backup().join("\n")}</pre>
+        <Button variant="secondary" onClick={() => void copy(backup().join("\n"), "Резервные коды скопированы")}>Скопировать коды</Button>
+        <Button onClick={() => setBackup([])}>Коды сохранены</Button>
+      </Modal>
+      <CloudPassword />
     </>
   );
 }
@@ -476,40 +583,6 @@ function Appearance() {
         <textarea id="theme-json" class="ns-input" style={{ height: "120px", padding: "8px" }} value={json()} onInput={(e) => setJson(e.currentTarget.value)} placeholder='{"name":"моя","scheme":"dark","colors":{"accent":"#ff8800"}}' />
       </div>
       <Button onClick={importTheme}>Применить</Button>
-    </>
-  );
-}
-
-function Plugins() {
-  const [url, setUrl] = createSignal("");
-  const [list, setList] = createSignal(listPlugins());
-  return (
-    <>
-      <p style={{ margin: 0 }} class="edited">Плагины работают в изолированной песочнице и видят только то, что вы разрешите.</p>
-      <TextField label="Адрес плагина (https://…/plugin.js)" value={url()} onInput={setUrl} />
-      <Button
-        onClick={async () => {
-          try {
-            await installPlugin(url().trim());
-            setList(listPlugins());
-            setUrl("");
-          } catch (e) {
-            toast(String(e), "error");
-          }
-        }}
-      >
-        Установить
-      </Button>
-      <For each={list()} fallback={<span class="edited">Нет установленных плагинов</span>}>
-        {(p) => (
-          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
-            <span>
-              <b>{p.manifest.name}</b> — {p.manifest.permissions.join(", ") || "без разрешений"}
-            </span>
-            <Button size="sm" variant="ghost" onClick={() => (removePlugin(p.url), setList(listPlugins()))}>Удалить</Button>
-          </div>
-        )}
-      </For>
     </>
   );
 }

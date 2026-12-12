@@ -20,7 +20,7 @@ export const STATUS_LABEL: Record<StatusName | "invisible", string> = {
 
 export function select(guild: Id | "@me", channel?: Id): void {
   setState("selection", { guild, channel });
-  if (channel) core().send({ case: "selectChannel", value: { channelId: BigInt(channel) } });
+  core().send({ case: "selectChannel", value: { channelId: channel ? BigInt(channel) : 0n } });
 }
 
 /** Open (or create) a DM; `e2ee` asks for an MLS-encrypted one. Returns the channel id. */

@@ -13,5 +13,5 @@ COPY --from=build /src/target/release/neoshard-server /usr/local/bin/neoshard-se
 USER neoshard
 ENV NEOSHARD_BIND=0.0.0.0:8080 NEOSHARD_LOG_FORMAT=json
 EXPOSE 8080
-HEALTHCHECK --interval=15s --timeout=3s CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 && grep -q ok <&3"]
+HEALTHCHECK --interval=15s --timeout=3s CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 && grep -q ok <&3"]
 ENTRYPOINT ["/usr/local/bin/neoshard-server"]

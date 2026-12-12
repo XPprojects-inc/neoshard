@@ -5,12 +5,22 @@
   "use strict";
   var listeners = [];
   var loaded = false;
+  var pending = [];
+  function failed() {
+    // Error strings can contain message content. Report only the failure.
+    parent.postMessage({ type: "error" }, "*");
+  }
+  window.addEventListener("error", failed);
+  window.addEventListener("unhandledrejection", failed);
   var api = Object.freeze({
     onMessage: function (cb) {
       if (typeof cb === "function") listeners.push(cb);
     },
     sendMessage: function (channelId, content) {
-      parent.postMessage({ type: "send-message", channelId: String(channelId), content: String(content) }, "*");
+      var msg = { type: "send-message", channelId: channelId == null ? "" : String(channelId), content: String(content) };
+      // Preserve sends during initialization, but only after successful startup.
+      if (pending === null) parent.postMessage(msg, "*");
+      else if (pending.length < 5) pending.push(msg);
     },
   });
   window.addEventListener("message", function (e) {
@@ -19,15 +29,19 @@
       loaded = true;
       try {
         new Function("neoshard", e.data.code)(api);
-      } catch (err) {
-        parent.postMessage({ type: "error", message: String(err) }, "*");
+        parent.postMessage({ type: "loaded" }, "*");
+        for (var j = 0; j < pending.length; j++) parent.postMessage(pending[j], "*");
+        pending = null;
+      } catch {
+        failed();
       }
     } else if (e.data.type === "message") {
       for (var i = 0; i < listeners.length; i++) {
         try {
           listeners[i](e.data);
-        } catch (err) {
-          /* plugin errors stay inside the sandbox */
+        } catch {
+          failed();
+          return;
         }
       }
     }

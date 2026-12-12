@@ -2105,7 +2105,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "neoshard-api"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-cli"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -2146,13 +2146,14 @@ dependencies = [
 
 [[package]]
 name = "neoshard-core"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "criterion",
  "futures-util",
  "getrandom 0.2.17",
+ "http",
  "js-sys",
  "neoshard-proto",
  "neoshard-server",
@@ -2179,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-federation"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2190,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-gateway"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -2211,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-loadtest"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -2226,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-media-auth"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -2239,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-presence"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "dashmap",
  "neoshard-proto",
@@ -2247,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-proto"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "bitflags 2.13.2",
  "pbjson",
@@ -2265,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-server"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -2292,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "neoshard-server-common"
-version = "0.1.0"
+version = "0.1.7"
 dependencies = [
  "aes-gcm",
  "anyhow",
